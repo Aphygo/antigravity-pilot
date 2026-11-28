@@ -69,4 +69,4 @@ On Windows:
 agent-desktop status
 python "%USERPROFILE%\.gemini\config\plugins\antigravity-pilot\scripts\pilot_ctl.py" doctor
 ```
-If macOS Accessibility or Screen Recording is denied, guide the user with `agent-desktop permissions --guide` and report the exact missing toggle in **System Settings → Privacy & Security**. On Linux, verify AT-SPI accessibility (`accessibility-bus`) and `xdotool`/display server support reported by `doctor`.
+If macOS Accessibility or Screen Recording is denied, guide the user with `agent-desktop permissions --guide` and report the exact missing toggle in **System Settings → Privacy & Security**. On Windows, Antigravity's built-in terminal runs on an isolated hidden Win32 desktop (`exebox-*`), so `agent-desktop` sees `0` host windows from inside Antigravity (regular PowerShell outside Antigravity and Docker/noVNC `sandbox_ctl.py` are unaffected). On Linux, verify AT-SPI accessibility (`accessibility-bus`) and `xdotool`/display server support reported by `doctor`.

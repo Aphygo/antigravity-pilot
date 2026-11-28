@@ -27,6 +27,8 @@ python "%USERPROFILE%\.gemini\config\plugins\antigravity-pilot\scripts\pilot_ctl
 python "%USERPROFILE%\.gemini\config\plugins\antigravity-pilot\scripts\sandbox_ctl.py" list
 ```
 
+> **Windows Antigravity sandbox (`exebox-*`):** Commands run inside Antigravity's Windows terminal execute on an isolated hidden Win32 desktop (`GetThreadDesktop` → `exebox-...`) rather than `Default`, so `agent-desktop` (`EnumWindows`) will report `0` host windows from inside Antigravity. Use a standard PowerShell session outside Antigravity for host-desktop control, or Level 2 Docker/noVNC sandboxes (`sandbox_ctl.py`), which are unaffected.
+
 - **Primary engine (`agent-desktop` on `PATH`):** Native accessibility automation on **Windows (`UIA`), macOS (`AX`), and Linux (`AT-SPI`)** (`snapshot`, `find`, `get`, `is`, `click`, `type`, `set-value`, `press`, `select`, `toggle`, `scroll`, `wait`, `batch`, `surfaces`, `launch`, `close-app`, `list-apps`, `list-windows`, `focus-window`, `clipboard-*`, `list-notifications`, `permissions`, `screenshot`). Every command returns a structured JSON envelope (`ok`, `data` or `error`).
 - **Complement engine (`pilot_ctl.py` / `bin/pilot-ctl`):** Zero-dependency Python 3 cross-platform CLI covering capabilities `agent-desktop` does not ship:
   - **Set-of-Mark & Grid Visual Fallback:** `screenshot <out.png> ... --annotate [--grid]`

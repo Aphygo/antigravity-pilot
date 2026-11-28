@@ -159,6 +159,21 @@ class _FakeWindowsPath(pathlib.PureWindowsPath):
         return self
 
 
+class _FakePosixPath(pathlib.PurePosixPath):
+    """Cross-Python-version (3.9-3.14) PurePosixPath helper for Linux simulation on Windows."""
+
+    @classmethod
+    def home(cls) -> "_FakePosixPath":
+        home_dir = os.environ.get("HOME") or "/home/user"
+        return cls(home_dir)
+
+    def expanduser(self) -> "_FakePosixPath":
+        s = str(self)
+        if s == "~" or s.startswith("~/"):
+            return self.home() / s[2:] if len(s) > 1 else self.home()
+        return self
+
+
 # ---------------------------------------------------------------------------
 # 1. png_overlay.py tests
 # ---------------------------------------------------------------------------
@@ -1043,26 +1058,41 @@ class TestWindowsPlatformSimulation(unittest.TestCase):
 class TestLinuxPlatformSimulation(unittest.TestCase):
     def test_linux_xdg_config_home_recipes_dir(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_PILOT_RECIPES_DIR"}
+        env["HOME"] = "/home/user"
         env["XDG_CONFIG_HOME"] = "/tmp/xdg-cfg"
         with (
             mock.patch.object(sys, "platform", "linux"),
             mock.patch.object(os, "name", "posix"),
+            mock.patch.object(pilot_ctl, "Path", _FakePosixPath),
             mock.patch.dict(os.environ, env, clear=True),
         ):
             self.assertEqual(
-                pilot_ctl.get_recipes_dir(),
-                Path("/tmp/xdg-cfg/antigravity-pilot/recipes"),
+                str(pilot_ctl.get_recipes_dir()),
+                "/tmp/xdg-cfg/antigravity-pilot/recipes",
+            )
+
+        env["XDG_CONFIG_HOME"] = "~/xdg-custom"
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(os, "name", "posix"),
+            mock.patch.object(pilot_ctl, "Path", _FakePosixPath),
+            mock.patch.dict(os.environ, env, clear=True),
+        ):
+            self.assertEqual(
+                str(pilot_ctl.get_recipes_dir()),
+                "/home/user/xdg-custom/antigravity-pilot/recipes",
             )
 
         env.pop("XDG_CONFIG_HOME", None)
         with (
             mock.patch.object(sys, "platform", "linux"),
             mock.patch.object(os, "name", "posix"),
+            mock.patch.object(pilot_ctl, "Path", _FakePosixPath),
             mock.patch.dict(os.environ, env, clear=True),
         ):
             self.assertEqual(
-                pilot_ctl.get_recipes_dir(),
-                Path.home() / ".config" / "antigravity-pilot" / "recipes",
+                str(pilot_ctl.get_recipes_dir()),
+                "/home/user/.config/antigravity-pilot/recipes",
             )
 
     def test_linux_notify_with_and_without_notify_send(self) -> None:

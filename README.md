@@ -121,6 +121,8 @@ agent-desktop status
 python "$HOME\.gemini\config\plugins\antigravity-pilot\scripts\pilot_ctl.py" doctor
 ```
 
+> **Windows note — Antigravity `exebox-*` desktop sandbox:** When terminal commands run inside Antigravity on Windows, they execute on an isolated hidden Win32 desktop (`GetThreadDesktop` → `exebox-...`) instead of `Default`. As a result, `agent-desktop` (`EnumWindows`) sees `0` host windows when invoked from Antigravity's built-in Windows terminal — this is an Antigravity Windows sandbox boundary, not a bug in `antigravity-pilot`. Standard PowerShell/Terminal sessions outside Antigravity and Level 2 Docker/noVNC sandboxes (`sandbox_ctl.py`) are unaffected.
+
 ---
 
 ## CLI Quick Reference
