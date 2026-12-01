@@ -19,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -30,6 +33,9 @@ if str(SCRIPT_DIR) not in sys.path:
 import png_overlay  # noqa: E402
 
 VERSION = "3.1.0"
+
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11434/v1/chat/completions"
+DEFAULT_LOCAL_LLM_MODEL = "qwen3:4b-instruct"
 
 RISKY_KEYWORDS: Tuple[str, ...] = (
     "send",
@@ -335,6 +341,51 @@ def fail_json_or_text(
 # ---------------------------------------------------------------------------
 
 
+def probe_local_llm(
+    llm_url: Optional[str] = None,
+    default_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Check whether a local OpenAI/Ollama endpoint is reachable without blocking."""
+    endpoint = (llm_url or os.environ.get("PILOT_LOCAL_LLM_URL") or DEFAULT_LOCAL_LLM_URL).strip()
+    target_model = (default_model or os.environ.get("PILOT_LOCAL_LLM_MODEL") or DEFAULT_LOCAL_LLM_MODEL).strip()
+    parsed = urllib.parse.urlsplit(endpoint)
+    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "http://127.0.0.1:11434"
+    info: Dict[str, Any] = {
+        "reachable": False,
+        "endpoint": endpoint,
+        "default_model": target_model,
+        "default_model_available": False,
+        "models": [],
+    }
+    for path, key in (("/api/tags", "models"), ("/v1/models", "data")):
+        try:
+            req = urllib.request.Request(base + path, method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8", "replace"))
+                    items = payload.get(key) if isinstance(payload, dict) else []
+                    names: List[str] = []
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict):
+                                nm = str(it.get("name") or it.get("id") or "").strip()
+                                if nm:
+                                    names.append(nm)
+                    info["reachable"] = True
+                    info["models"] = names
+                    if ":" in target_model:
+                        info["default_model_available"] = any(nm == target_model for nm in names)
+                    else:
+                        info["default_model_available"] = any(
+                            nm == target_model or nm.split(":")[0] == target_model
+                            for nm in names
+                        )
+                    return info
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+    return info
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     ad_path = find_agent_desktop()
     ad_version: Optional[str] = None
@@ -380,6 +431,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    local_llm_info = probe_local_llm()
+
     report: Dict[str, Any] = {
         "ok": bool(ad_path),
         "version": VERSION,
@@ -398,6 +451,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "running": docker_running,
         },
         "macos_accelerator": macos_accel,
+        "local_llm": local_llm_info,
         "recipes_dir": str(get_recipes_dir()),
     }
 
@@ -432,6 +486,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print(f"  macOS Accelerator: available (input_monitoring={im_str}) [{macos_accel['path']}]")
             else:
                 print("  macOS Accelerator: not built (optional; run ./install.sh)")
+        if local_llm_info["reachable"]:
+            m_list = ", ".join(local_llm_info["models"][:5]) or "none"
+            ready_lbl = "ready" if local_llm_info["default_model_available"] else "missing default"
+            print(f"  Local LLM:         reachable ({ready_lbl}: {local_llm_info['default_model']}; models: {m_list})")
+        else:
+            print(f"  Local LLM:         offline ({local_llm_info['endpoint']})")
         print(f"  Recipes dir:       {report['recipes_dir']}")
     return 0
 
@@ -867,10 +927,15 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
     origin_y = 0.0
     scale_x = 1.0
     scale_y = 1.0
+    native_w = img_w
+    native_h = img_h
+    max_width = int(getattr(args, "max_width", 1280) or 0)
+    need_downscale = max_width > 0 and img_w > max_width
 
-    # Decode PNG once if we need overlays or shadow-border detection
-    if raw_buf is None and (args.annotate or args.grid):
+    # Decode PNG once if we need overlays, downscaling, or shadow-border detection
+    if raw_buf is None and (args.annotate or args.grid or need_downscale):
         img_w, img_h, raw_buf = png_overlay.read_png(out_path)
+        native_w, native_h = img_w, img_h
 
     if logical_bounds:
         origin_x = float(logical_bounds.get("x", 0.0))
@@ -901,9 +966,18 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
         scale_x = sf
         scale_y = sf
 
+    downscaled = False
+    if need_downscale and raw_buf is not None:
+        new_w, new_h, raw_buf = png_overlay.downscale_rgba(raw_buf, img_w, img_h, max_width)
+        if new_w != img_w or new_h != img_h:
+            scale_x *= new_w / float(img_w)
+            scale_y *= new_h / float(img_h)
+            img_w, img_h = new_w, new_h
+            downscaled = True
+
     # Step 4: Render grid and/or SoM annotations via zero-dependency png_overlay
     rendered_count = 0
-    if raw_buf is not None and (args.annotate or args.grid or used_screen_crop_fallback):
+    if raw_buf is not None and (args.annotate or args.grid or used_screen_crop_fallback or downscaled):
         if args.grid:
             png_overlay.render_grid(raw_buf, img_w, img_h, step=100, scale_x=scale_x, scale_y=scale_y)
         if args.annotate and elements:
@@ -933,6 +1007,9 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
         "path": str(out_path),
         "width": img_w,
         "height": img_h,
+        "native_width": native_w,
+        "native_height": native_h,
+        "downscaled": downscaled,
         "app": args.app,
         "window_id": resolved_window_id,
         "annotated": bool(args.annotate),
@@ -960,13 +1037,18 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
     }
 
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if getattr(args, "compact_json", False):
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         flags_desc = []
         if args.annotate:
             flags_desc.append(f"som={rendered_count}/{len(elements)}")
         if args.grid:
             flags_desc.append("grid=100pt")
+        if downscaled:
+            flags_desc.append(f"scaled_from={native_w}x{native_h}")
         extra = f" ({', '.join(flags_desc)})" if flags_desc else ""
         print(f"Saved screenshot: {out_path} [{img_w}x{img_h}]{extra}")
         for el in elements:
@@ -977,6 +1059,393 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
             print(
                 f"  [{el['short_id']}] ({el['ref_id']}) {el['role']} \"{label_name}\" @({cx},{cy})"
             )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 2b. local-filter (Tier-0 pruning + local OpenAI-compatible UI distillation)
+# ---------------------------------------------------------------------------
+
+_UI_DROP_EXACT_ROLES = frozenset({"ignored", "generic", "group", "none", "image", "sectionheader"})
+_UI_KEEP_HINTS = (
+    '"',
+    "button",
+    "link",
+    "textbox",
+    "textfield",
+    "checkbox",
+    "radio",
+    "switch",
+    "combobox",
+    "menuitem",
+    "tab",
+    "heading",
+    "banner",
+    "main",
+    "navigation",
+    "dialog",
+    "alert",
+    "status",
+    "search",
+    "slider",
+    "value=",
+    "url=",
+    "checked",
+    "focused",
+    "selected",
+    "disabled",
+    "expanded",
+)
+_URL_ATTR_RE = re.compile(r'(url=")([^"]{100,})(")')
+_GOAL_WORD_RE = re.compile(r"[^\W_]{3,}", re.UNICODE)
+
+
+def _collapse_multiline_attrs(raw_text: str) -> List[str]:
+    """Collapse multiline quoted attribute blocks (e.g. textbox value='...\\n...') onto single lines."""
+    out_lines: List[str] = []
+    in_value = False
+    buf: List[str] = []
+    for raw_line in raw_text.splitlines():
+        if in_value:
+            buf.append(raw_line.strip())
+            if raw_line.rstrip().endswith('"'):
+                joined = " ".join(x for x in buf if x)
+                m_val = re.search(r'^(.*?value=")([^"]*)(".*)$', joined)
+                if m_val and len(m_val.group(2)) > 120:
+                    joined = f'{m_val.group(1)}{m_val.group(2)[:100]}...{m_val.group(3)}'
+                out_lines.append(joined)
+                buf = []
+                in_value = False
+            continue
+        if 'value="' in raw_line and not raw_line.rstrip().endswith('"') and raw_line.count('"') % 2 == 1:
+            in_value = True
+            buf = [raw_line.rstrip()]
+        else:
+            out_lines.append(raw_line)
+    if buf:
+        out_lines.append(" ".join(buf))
+    return out_lines
+
+
+def _flatten_agent_desktop_json(raw_text: str) -> Optional[str]:
+    """Flatten single-line agent-desktop snapshot JSON into compact node lines."""
+    stripped = raw_text.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    tree = obj.get("tree")
+    if tree is None and isinstance(obj.get("data"), dict):
+        tree = obj["data"].get("tree")
+    if not isinstance(tree, dict):
+        return None
+
+    lines: List[str] = []
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if not isinstance(node, dict):
+            return
+        ref_id = str(node.get("ref_id") or "").strip()
+        role = str(node.get("role") or "").strip()
+        name = str(node.get("name") or node.get("description") or "").replace("\n", " ").strip()
+        val = str(node.get("value") or "").replace("\n", " ").strip()
+        states = node.get("states") if isinstance(node.get("states"), list) else []
+        if ref_id or name or val:
+            parts = []
+            if ref_id:
+                parts.append(ref_id)
+            if role:
+                parts.append(role)
+            if name:
+                parts.append(f'"{name[:120]}"')
+            if val and val != name:
+                parts.append(f'value="{val[:120]}"')
+            if states:
+                parts.append("states=" + ",".join(str(s) for s in states))
+            lines.append((" " * min(4, depth)) + " ".join(parts))
+        children = node.get("children")
+        if isinstance(children, list):
+            for ch in children:
+                walk(ch, depth + 1)
+
+    walk(tree)
+    return "\n".join(lines) if lines else None
+
+
+def _window_by_goal(lines: List[str], max_chars: int, goal: str) -> str:
+    joined = "\n".join(lines)
+    if max_chars <= 0 or len(joined) <= max_chars:
+        return joined
+
+    goal_words = [w.casefold() for w in _GOAL_WORD_RE.findall(goal or "")]
+    chosen: set[int] = set()
+    if goal_words:
+        for idx, ln in enumerate(lines):
+            low = ln.casefold()
+            if any(gw in low for gw in goal_words):
+                for n in range(max(0, idx - 2), min(len(lines), idx + 3)):
+                    chosen.add(n)
+    if chosen:
+        selected: List[Tuple[int, str]] = []
+        used = 0
+        priority_indices = sorted(chosen)
+        other_controls = [
+            i for i, ln in enumerate(lines)
+            if i not in chosen and any(k in ln.lower() for k in ("button", "navigation", "dialog", "heading"))
+        ]
+        for idx in priority_indices + other_controls:
+            ln = lines[idx]
+            if used + len(ln) + 1 > max_chars - 28:
+                continue
+            selected.append((idx, ln))
+            used += len(ln) + 1
+        selected.sort(key=lambda pair: pair[0])
+        return "\n".join(ln for _i, ln in selected)
+
+    return joined[: max_chars - 24].rstrip() + "\n...[truncated locally]"
+
+
+def prefilter_ui_text(raw_text: str, max_chars: int = 9000, goal: str = "") -> str:
+    """Deterministically prune unlabeled structural noise from UI accessibility trees."""
+    flattened = _flatten_agent_desktop_json(raw_text)
+    if flattened is not None:
+        return _window_by_goal(flattened.splitlines(), max_chars=max_chars, goal=goal)
+
+    kept: List[str] = []
+    for raw_line in _collapse_multiline_attrs(raw_text):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if low.endswith(" ignored") or low == "ignored":
+            continue
+        if not any(tok in low for tok in _UI_KEEP_HINTS):
+            tokens = [t for t in low.split() if not t.startswith("uid=")]
+            if tokens and all(t in _UI_DROP_EXACT_ROLES or t.startswith("level=") for t in tokens):
+                continue
+        cleaned = _URL_ATTR_RE.sub(lambda m: f"{m.group(1)}{m.group(2)[:90]}...{m.group(3)}", stripped)
+        leading = len(raw_line) - len(raw_line.lstrip(" "))
+        indent = " " * min(3, leading // 4)
+        kept.append(f"{indent}{cleaned}")
+
+    return _window_by_goal(kept, max_chars=max_chars, goal=goal)
+
+
+def _extract_json_object(raw_content: str) -> Optional[Dict[str, Any]]:
+    text = raw_content.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if 0 <= start < end:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def query_local_llm(
+    prompt: str,
+    system_prompt: str,
+    *,
+    llm_url: str,
+    model: str,
+    timeout: float = 60.0,
+    max_tokens: int = 512,
+) -> Dict[str, Any]:
+    """Call an OpenAI-compatible local endpoint (Ollama / llama-server / mlx_lm.server)."""
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        llm_url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_resp = resp.read().decode("utf-8", "replace")
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    data = json.loads(raw_resp)
+    choices = data.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg, dict):
+            content = str(msg.get("content") or "")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return {
+        "content": content,
+        "parsed": _extract_json_object(content),
+        "usage": usage,
+        "latency_ms": latency_ms,
+    }
+
+
+def cmd_local_filter(args: argparse.Namespace) -> int:
+    llm_url = (args.llm_url or os.environ.get("PILOT_LOCAL_LLM_URL") or DEFAULT_LOCAL_LLM_URL).strip()
+    model = (args.model or os.environ.get("PILOT_LOCAL_LLM_MODEL") or DEFAULT_LOCAL_LLM_MODEL).strip()
+
+    raw_text = ""
+    source_desc = "stdin"
+    if args.input:
+        in_path = Path(args.input).expanduser()
+        if not in_path.is_file():
+            fail_json_or_text(f"Input file not found: {in_path}", code="INPUT_NOT_FOUND", as_json=args.json)
+        raw_text = in_path.read_text(encoding="utf-8", errors="replace")
+        source_desc = str(in_path)
+    elif args.stdin or (not args.app and not args.window_id):
+        if sys.stdin is not None:
+            raw_text = sys.stdin.read()
+        source_desc = "stdin"
+    else:
+        snap_cmd = ["snapshot", "-i", "--compact"]
+        if args.skeleton:
+            snap_cmd.append("--skeleton")
+        if args.max_depth is not None:
+            snap_cmd.extend(["--max-depth", str(args.max_depth)])
+        if args.app:
+            snap_cmd.extend(["--app", args.app])
+        if args.window_id:
+            snap_cmd.extend(["--window-id", args.window_id])
+        rc, env, out, err = run_agent_desktop(
+            snap_cmd, session=args.session, agent_id=args.agent_id, timeout=20.0
+        )
+        if rc != 0:
+            msg = err.strip() or out.strip() or "agent-desktop snapshot failed"
+            if isinstance(env, dict) and isinstance(env.get("error"), dict):
+                msg = str(env["error"].get("message") or env["error"])
+            fail_json_or_text(msg, code="SNAPSHOT_FAILED", as_json=args.json)
+        raw_text = json.dumps(env.get("data", env), ensure_ascii=False) if isinstance(env, dict) else out
+        source_desc = f"agent-desktop:{args.app or args.window_id}"
+
+    raw_chars = len(raw_text)
+    max_in = max(1000, int(args.max_input_chars))
+    distilled = prefilter_ui_text(raw_text, max_chars=max_in, goal=args.goal)
+    prefiltered_chars = len(distilled)
+
+    if args.prefilter_only:
+        out_payload: Dict[str, Any] = {
+            "ok": True,
+            "mode": "prefilter_only",
+            "goal": args.goal,
+            "source": source_desc,
+            "raw_chars": raw_chars,
+            "prefiltered_chars": prefiltered_chars,
+            "est_raw_tokens": max(1, (raw_chars + 3) // 4) if raw_chars else 0,
+            "est_output_tokens": max(1, (prefiltered_chars + 3) // 4) if prefiltered_chars else 0,
+            "cloud_token_reduction_pct": (
+                round((1.0 - prefiltered_chars / float(raw_chars)) * 100.0, 2) if raw_chars else 0.0
+            ),
+            "distilled_text": distilled,
+        }
+        if args.json:
+            if args.compact_json:
+                print(json.dumps(out_payload, ensure_ascii=False, separators=(",", ":")))
+            else:
+                print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+        else:
+            print(distilled)
+        return 0
+
+    max_matches = max(1, min(20, int(args.max_matches)))
+    system_prompt = (
+        "You are a deterministic UI tree distiller. Extract ONLY the UI elements relevant to the user goal. "
+        "Reply with STRICT JSON only (no markdown fences, no extra prose) matching schema: "
+        '{"summary":"<1 short sentence>","matches":[{"ref":"<exact ref or uid>","role":"<role>","label":"<exact label>","reason":"<short>"}],"next_action":"<single concrete step>"}. '
+        f"Return at most {max_matches} matches. Never invent refs or labels not present in the input."
+    )
+    user_prompt = f"GOAL: {args.goal}\n\nUI_TREE:\n{distilled}"
+    try:
+        llm_res = query_local_llm(
+            user_prompt,
+            system_prompt,
+            llm_url=llm_url,
+            model=model,
+            timeout=float(args.timeout),
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        fail_json_or_text(
+            f"Local LLM unavailable at {llm_url} (model={model}): {exc}",
+            code="LOCAL_LLM_UNAVAILABLE",
+            as_json=args.json,
+        )
+
+    parsed = llm_res.get("parsed") or {}
+    matches = parsed.get("matches") if isinstance(parsed.get("matches"), list) else []
+    matches = matches[:max_matches]
+    summary = str(parsed.get("summary") or "").strip()
+    next_action = str(parsed.get("next_action") or "").strip()
+
+    compact_result: Dict[str, Any] = {
+        "ok": True,
+        "goal": args.goal,
+        "source": source_desc,
+        "model": model,
+        "llm_url": llm_url,
+        "latency_ms": llm_res["latency_ms"],
+        "local_usage": llm_res.get("usage") or {},
+        "raw_chars": raw_chars,
+        "prefiltered_chars": prefiltered_chars,
+        "summary": summary,
+        "matches": matches,
+        "next_action": next_action,
+    }
+    if not parsed:
+        compact_result["raw_model_output"] = llm_res["content"][:800]
+
+    serialized_compact = json.dumps(compact_result, ensure_ascii=False, separators=(",", ":"))
+    out_chars = len(serialized_compact)
+    compact_result["output_chars"] = out_chars
+    compact_result["est_raw_tokens"] = max(1, (raw_chars + 3) // 4) if raw_chars else 0
+    compact_result["est_output_tokens"] = max(1, (out_chars + 3) // 4)
+    compact_result["cloud_token_reduction_pct"] = (
+        round((1.0 - out_chars / float(raw_chars)) * 100.0, 2) if raw_chars else 0.0
+    )
+
+    if args.json:
+        if args.compact_json:
+            print(json.dumps(compact_result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(compact_result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"local-filter [{model}] ({llm_res['latency_ms']} ms): "
+            f"{raw_chars} -> {out_chars} chars ({compact_result['cloud_token_reduction_pct']}% reduction)"
+        )
+        if summary:
+            print(f"Summary: {summary}")
+        for m in matches:
+            if isinstance(m, dict):
+                print(f"  - {m.get('ref')} | {m.get('role')} | {m.get('label')} | {m.get('reason')}")
+        if next_action:
+            print(f"Next: {next_action}")
     return 0
 
 
@@ -2278,10 +2747,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_shot.add_argument("--annotate", action="store_true", help="Overlay Set-of-Mark bounding boxes and refs.")
     p_shot.add_argument("--grid", action="store_true", help="Overlay 100pt logical coordinate grid.")
     p_shot.add_argument("--max-depth", type=int, default=None, help="Maximum AX snapshot depth.")
-    p_shot.add_argument("--limit", type=int, default=120, help="Max interactive elements to annotate (default 120).")
+    p_shot.add_argument("--limit", type=int, default=60, help="Max interactive elements to annotate (default 60).")
+    p_shot.add_argument("--max-width", type=int, default=1280, help="Downscale PNG width to <= N px (0 = native, default 1280).")
     p_shot.add_argument("--session", help="agent-desktop session namespace.")
     p_shot.add_argument("--agent-id", help="agent-desktop subagent ID.")
     p_shot.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_shot.add_argument("--compact-json", action="store_true", help="Minify JSON output to save tokens.")
+
+    # local-filter
+    p_lf = sub.add_parser(
+        "local-filter",
+        help="Prune and distill dense UI trees locally via an OpenAI-compatible LLM (0 cloud tokens).",
+    )
+    p_lf.add_argument("--goal", required=True, help="Target element or task description to extract.")
+    p_lf.add_argument("--app", help="Live app name to snapshot via agent-desktop.")
+    p_lf.add_argument("--window-id", help="Specific window ID for live agent-desktop snapshot.")
+    p_lf.add_argument("--skeleton", action="store_true", help="Pass --skeleton when snapshotting via agent-desktop.")
+    p_lf.add_argument("--max-depth", type=int, default=None, help="Maximum snapshot depth.")
+    p_lf.add_argument("--input", help="Path to an existing snapshot/tree text file.")
+    p_lf.add_argument("--stdin", action="store_true", help="Read snapshot/tree text from stdin.")
+    p_lf.add_argument("--llm-url", default=None, help=f"OpenAI-compatible endpoint (default {DEFAULT_LOCAL_LLM_URL}).")
+    p_lf.add_argument("--model", default=None, help=f"Local model name (default {DEFAULT_LOCAL_LLM_MODEL}).")
+    p_lf.add_argument("--max-matches", type=int, default=8, help="Max extracted element matches (default 8).")
+    p_lf.add_argument("--max-input-chars", type=int, default=9000, help="Max prefiltered chars sent to local LLM (default 9000).")
+    p_lf.add_argument("--timeout", type=float, default=90.0, help="Local LLM HTTP timeout in seconds (default 90).")
+    p_lf.add_argument("--prefilter-only", action="store_true", help="Run Tier-0 deterministic pruning only (no LLM call).")
+    p_lf.add_argument("--session", help="agent-desktop session namespace.")
+    p_lf.add_argument("--agent-id", help="agent-desktop subagent ID.")
+    p_lf.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_lf.add_argument("--compact-json", action="store_true", help="Minify JSON output to save tokens.")
 
     # window-tile
     p_tile = sub.add_parser("window-tile", help="Tile an application window to a display region.")
@@ -2396,6 +2890,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_code = cmd_doctor(args)
         elif cmd == "screenshot":
             exit_code = cmd_screenshot(args)
+        elif cmd == "local-filter":
+            exit_code = cmd_local_filter(args)
         elif cmd == "window-tile":
             exit_code = cmd_window_tile(args)
         elif cmd == "guard-check":
