@@ -8,6 +8,7 @@ grid overlays, and Set-of-Mark (SoM) interactive element annotations.
 
 from __future__ import annotations
 
+import array
 import struct
 import zlib
 from pathlib import Path
@@ -908,6 +909,35 @@ def crop_rgba(
         dst_off = row * dst_stride
         mv_dst[dst_off : dst_off + dst_stride] = mv_src[src_off : src_off + dst_stride]
     return out_w, out_h, out
+
+
+def downscale_rgba(
+    buf: Union[bytearray, bytes, memoryview],
+    w: int,
+    h: int,
+    max_width: int,
+) -> Tuple[int, int, bytearray]:
+    """Downscale an RGBA buffer proportionally so width <= max_width (pure stdlib)."""
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid source image dimensions: {w}x{h}")
+    if max_width <= 0 or w <= max_width:
+        return w, h, bytearray(buf)
+    new_w = int(max_width)
+    new_h = max(1, int(round(h * (new_w / float(w)))))
+    src_x = [min(w - 1, (x * w) // new_w) for x in range(new_w)]
+    mv_src = memoryview(buf)
+    src_u32 = mv_src.cast("I")
+    out = bytearray(new_w * new_h * 4)
+    dst_u32 = memoryview(out).cast("I")
+    for ny in range(new_h):
+        sy = min(h - 1, (ny * h) // new_h)
+        s_row_off = sy * w
+        d_row_off = ny * new_w
+        row_slice = src_u32[s_row_off : s_row_off + w]
+        dst_u32[d_row_off : d_row_off + new_w] = array.array(
+            "I", (row_slice[sx] for sx in src_x)
+        )
+    return new_w, new_h, out
 
 
 def detect_opaque_bounds(

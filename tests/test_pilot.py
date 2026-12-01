@@ -1269,5 +1269,225 @@ class TestSandboxCtl(unittest.TestCase):
         self.assertIn("not responding", err_buf2.getvalue())
 
 
+class OptimizationAndLocalFilterTests(unittest.TestCase):
+    def test_downscale_rgba_and_screenshot_max_width(self) -> None:
+        # 200x100 image -> no-op at max_width=200, downscales to 100x50 at max_width=100
+        w, h = 200, 100
+        buf = bytearray(w * h * 4)
+        for y in range(h):
+            for x in range(w):
+                off = (y * w + x) * 4
+                buf[off : off + 4] = bytes((x % 256, y % 256, 200, 255))
+
+        nw0, nh0, out0 = png_overlay.downscale_rgba(buf, w, h, 200)
+        self.assertEqual((nw0, nh0), (200, 100))
+        self.assertEqual(len(out0), w * h * 4)
+
+        nw1, nh1, out1 = png_overlay.downscale_rgba(buf, w, h, 100)
+        self.assertEqual((nw1, nh1), (100, 50))
+        self.assertEqual(len(out1), 100 * 50 * 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "retina.png"
+            png_overlay.write_png(png_path, w, h, buf)
+
+            def fake_run_ad(args: Sequence[str], **_kwargs: Any) -> Tuple[int, Optional[Dict[str, Any]], str, str]:
+                if args[0] == "list-displays":
+                    return 0, {"ok": True, "data": [{"index": 0, "scale": 2.0, "bounds": {"x": 0, "y": 0, "width": 100, "height": 50}}]}, "", ""
+                if args[0] == "list-windows":
+                    return 0, {"ok": True, "data": []}, "", ""
+                if args[0] == "screenshot":
+                    return 0, {"ok": True, "data": {"scale_factor": 2.0}}, "", ""
+                if args[0] == "snapshot":
+                    return 0, {
+                        "ok": True,
+                        "data": {
+                            "snapshot_id": "s1",
+                            "tree": {
+                                "role": "AXWindow",
+                                "bounds": {"x": 0, "y": 0, "width": 100, "height": 50},
+                                "children": [
+                                    {
+                                        "ref": "@s1:e1",
+                                        "role": "AXButton",
+                                        "name": "Save",
+                                        "bounds": {"x": 10, "y": 10, "width": 30, "height": 15},
+                                    }
+                                ],
+                            },
+                        },
+                    }, "", ""
+                return 1, None, "", "unexpected"
+
+            with mock.patch.object(pilot_ctl, "run_agent_desktop", side_effect=fake_run_ad), mock.patch.object(
+                pilot_ctl, "get_refs_cache_path", return_value=Path(tmp) / "refs.json"
+            ):
+                rc, stdout, _stderr = _capture_pilot_main(
+                    ["screenshot", str(png_path), "--annotate", "--max-width", "100", "--json", "--compact-json"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("\n  ", stdout.strip())
+            payload = json.loads(stdout)
+            self.assertTrue(payload["downscaled"])
+            self.assertEqual((payload["native_width"], payload["native_height"]), (200, 100))
+            self.assertEqual((payload["width"], payload["height"]), (100, 50))
+            self.assertEqual(png_overlay.read_png_dimensions(png_path), (100, 50))
+            self.assertEqual(payload["elements_count"], 1)
+            self.assertEqual(payload["rendered_elements"], 1)
+            self.assertEqual(payload["elements"][0]["ref_id"], "@s1:e1")
+
+    def test_prefilter_ui_text_and_local_filter(self) -> None:
+        noisy = "\n".join(
+            [
+                "  uid=9_1 ignored",
+                "  uid=9_2 generic",
+                "    uid=9_3 group",
+                '  uid=4_17 "Private Portfolio"',
+                '  uid=3_179 button "Update Live Site"',
+                '  uid=5_99 link "Docs" url="https://example.com/' + ("a" * 200) + '"',
+            ]
+        )
+        distilled = pilot_ctl.prefilter_ui_text(noisy, max_chars=4000)
+        self.assertNotIn("uid=9_1", distilled)
+        self.assertNotIn("uid=9_2", distilled)
+        self.assertNotIn("uid=9_3", distilled)
+        self.assertIn('uid=4_17 "Private Portfolio"', distilled)
+        self.assertIn('uid=3_179 button "Update Live Site"', distilled)
+        self.assertIn("...", distilled)
+
+        # Also verify compact flattening of single-line agent-desktop JSON snapshots
+        ad_json = json.dumps(
+            {
+                "snapshot_id": "s9",
+                "tree": {
+                    "role": "window",
+                    "children": [
+                        {
+                            "ref_id": "@s9:e1",
+                            "role": "textfield",
+                            "name": "Address bar",
+                            "value": "http://127.0.0.1:4318",
+                            "available_actions": ["Click", "SetFocus"],
+                        },
+                        {
+                            "ref": "@s9:e2",
+                            "role": "button",
+                            "name": "Save",
+                        },
+                    ],
+                },
+            }
+        )
+        flat = pilot_ctl.prefilter_ui_text(ad_json, max_chars=4000)
+        self.assertIn("@s9:e1 textfield", flat)
+        self.assertIn('@s9:e2 button "Save"', flat)
+        self.assertNotIn("available_actions", flat)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree_file = Path(tmp) / "tree.txt"
+            tree_file.write_text(noisy, encoding="utf-8")
+
+            rc_pre, out_pre, _ = _capture_pilot_main(
+                ["local-filter", "--input", str(tree_file), "--goal", "Publish", "--prefilter-only", "--json", "--compact-json"]
+            )
+            self.assertEqual(rc_pre, 0)
+            pre_data = json.loads(out_pre)
+            self.assertEqual(pre_data["mode"], "prefilter_only")
+            self.assertLess(pre_data["prefiltered_chars"], pre_data["raw_chars"])
+
+            fake_llm = {
+                "content": '{"summary":"Found Update Live Site","matches":[{"ref":"3_179","role":"button","label":"Update Live Site","reason":"publishes site"}],"next_action":"click 3_179"}',
+                "parsed": {
+                    "summary": "Found Update Live Site",
+                    "matches": [{"ref": "3_179", "role": "button", "label": "Update Live Site", "reason": "publishes site"}],
+                    "next_action": "click 3_179",
+                },
+                "usage": {"prompt_tokens": 42, "completion_tokens": 24},
+                "latency_ms": 123.4,
+            }
+            with mock.patch.object(pilot_ctl, "query_local_llm", return_value=fake_llm):
+                rc_llm, out_llm, _ = _capture_pilot_main(
+                    ["local-filter", "--input", str(tree_file), "--goal", "Update Live Site", "--json", "--compact-json"]
+                )
+            self.assertEqual(rc_llm, 0)
+            res = json.loads(out_llm)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["matches"][0]["ref"], "3_179")
+            self.assertGreater(res["cloud_token_reduction_pct"], -50.0)
+
+    def test_probe_local_llm_tag_matching(self) -> None:
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self.status = 200
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        def _probe_with_models(models: Sequence[str], target: str) -> Dict[str, Any]:
+            payload = json.dumps({"models": [{"name": m} for m in models]}).encode("utf-8")
+            with mock.patch.object(pilot_ctl.urllib.request, "urlopen", return_value=_FakeResp(payload)):
+                return pilot_ctl.probe_local_llm(
+                    llm_url="http://127.0.0.1:11434/v1/chat/completions",
+                    default_model=target,
+                )
+
+        res_exact = _probe_with_models(["qwen3:4b-instruct"], "qwen3:4b-instruct")
+        self.assertTrue(res_exact["default_model_available"])
+
+        res_wrong_tag = _probe_with_models(["qwen3:8b"], "qwen3:4b-instruct")
+        self.assertFalse(res_wrong_tag["default_model_available"])
+
+        res_tagless = _probe_with_models(["aphygo-svea-8b:latest"], "aphygo-svea-8b")
+        self.assertTrue(res_tagless["default_model_available"])
+
+    def test_local_llm_url_scheme_validation(self) -> None:
+        bad_urls = [
+            "file:///etc/passwd",
+            "file://localhost/etc/passwd",
+            "ftp://127.0.0.1:11434/v1/chat/completions",
+            "http://",
+        ]
+        with mock.patch.object(
+            pilot_ctl.urllib.request,
+            "urlopen",
+            side_effect=AssertionError("urlopen must not be called"),
+        ):
+            for bad in bad_urls:
+                with self.subTest(bad_url=bad):
+                    res = pilot_ctl.probe_local_llm(llm_url=bad)
+                    self.assertFalse(res["reachable"])
+                    self.assertIn("error", res)
+                    with self.assertRaises(ValueError):
+                        pilot_ctl.query_local_llm("p", "s", llm_url=bad, model="qwen3:4b-instruct")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tree_file = Path(tmp) / "tree.txt"
+                tree_file.write_text('uid=1_1 button "Save"\n', encoding="utf-8")
+                rc, stdout, _stderr = _capture_pilot_main(
+                    [
+                        "local-filter",
+                        "--input",
+                        str(tree_file),
+                        "--goal",
+                        "Save",
+                        "--llm-url",
+                        "file:///etc/passwd",
+                        "--json",
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "LOCAL_LLM_UNAVAILABLE")
+            self.assertIn("http/https", payload["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 ---
 name: desktop-operator
-description: Autonomous cross-platform desktop GUI operator (Windows, macOS & Linux) using agent-desktop (headless AX/UIA/AT-SPI), pilot_ctl.py (Set-of-Mark --annotate/--grid, Risk-Guard + JSONL trace, window-tile, recipes), and sandbox_ctl.py (parallel virtual Linux desktops with live noVNC).
+description: Autonomous cross-platform desktop GUI operator (Windows, macOS & Linux) using agent-desktop (headless AX/UIA/AT-SPI), pilot_ctl.py (local LLM `local-filter`, Set-of-Mark `--annotate --max-width 1280`, Risk-Guard + JSONL trace, window-tile, recipes), and sandbox_ctl.py (parallel virtual Linux desktops with live noVNC). Prefer invoking on `flash_lite` / `flash` when available.
 subagent: true
 mainAgent: false
 tools: [run_command, read_file, manage_task]
@@ -34,9 +34,9 @@ Repeat this loop until the task's completion condition is met:
    - **System / Window CLI:** Check `list-apps`, `list-windows`, `launch`, `focus-window`, `clipboard-get`, or `pilot_ctl.py window-tile` / `recipe` / `notify` / `shortcut` directly when clicking UI is unnecessary.
    - **Semantic Accessibility Tree (Default for UI):**
      - Use `agent-desktop find` when you know the exact role or name.
-     - For dense or Chromium/Electron apps, run `agent-desktop snapshot --skeleton --app "<App>" -i --compact`, then drill into one region with `agent-desktop snapshot --root @<snapshot_id>:eN -i --compact` (omit `-i` on a row container if you need static-text labels).
+     - For dense or Chromium/Electron apps, prefer distilling first via local LLM (`pilot_ctl.py local-filter --app "<App>" --goal "<subgoal>" --json --compact-json`, 0 cloud tokens), or run `agent-desktop snapshot --skeleton --app "<App>" -i --compact` and drill with `--root @<snapshot_id>:eN -i --compact`.
      - Target open overlays with `--surface menu|menubar|menu-bar-extras|sheet|alert|popover|dock` (never `--skeleton` a surface).
-   - **Visual Fallback (Last Resort — Prefer Set-of-Mark `--annotate`):** When an app lacks accessibility exposure or visual grounding is required (canvas, WebGL, custom views), use zero-dep Set-of-Mark `pilot_ctl.py screenshot <out.png> --app "<App>" --annotate` as your first-choice visual fallback (combine with `--grid` if exact coordinates are also needed) and inspect it via `read_file`.
+   - **Visual Fallback (Last Resort — Prefer Set-of-Mark `--annotate --max-width 1280`):** When an app lacks accessibility exposure or visual grounding is required (canvas, WebGL, custom views), use zero-dep Set-of-Mark `pilot_ctl.py screenshot <out.png> --app "<App>" --annotate --max-width 1280 --json --compact-json` as your first-choice visual fallback (combine with `--grid` if exact coordinates are also needed) and inspect it via `read_file`.
 
 2. **Act:**
    - Pass qualified refs verbatim (`@<snapshot_id>:e<N>`).
