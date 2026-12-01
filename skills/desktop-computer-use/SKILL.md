@@ -49,7 +49,10 @@ Inspect `/tmp/pilot_som.png` via `read_file`, then act with `pilot-ctl safe-clic
 - **Risk-Guard & Audit:** Destructive/external-send actions exit with code `2` (`RISK_GUARD_BLOCKED`); never pass `--confirm-risky` without explicit user approval. Pass `--trace <file.jsonl>` or `PILOT_CTL_TRACE` for audit logs.
 - **Permissions:** Check `pilot-ctl doctor` and `agent-desktop permissions` (`--guide` on macOS).
 
-## Deep References (Load Only When Needed)
+## Command Index & Deep References
+
+- **`pilot_ctl.py` (`bin/pilot-ctl`):** `doctor`, `local-filter`, `screenshot`, `window-tile`, `guard-check`, `safe-click`, `safe-close`, `recipe` (`list`, `show`, `save`, `run`, `delete`), `notify`, `record`, `shortcut`
+- **`sandbox_ctl.py` (`bin/sandbox-ctl`):** `build`, `up`, `exec`, `url`, `list`, `down`, `down-all`
 - Full CLI & recipe flags: [cli-reference.md](references/cli-reference.md)
 - Windows (`exebox-*`, PowerShell) & Linux (`AT-SPI`, X11/Wayland): [windows-linux.md](references/windows-linux.md)
 - Containerized virtual desktops & noVNC takeover: [sandbox-novnc.md](references/sandbox-novnc.md)

@@ -1319,7 +1319,9 @@ class OptimizationAndLocalFilterTests(unittest.TestCase):
                     }, "", ""
                 return 1, None, "", "unexpected"
 
-            with mock.patch.object(pilot_ctl, "run_agent_desktop", side_effect=fake_run_ad):
+            with mock.patch.object(pilot_ctl, "run_agent_desktop", side_effect=fake_run_ad), mock.patch.object(
+                pilot_ctl, "get_refs_cache_path", return_value=Path(tmp) / "refs.json"
+            ):
                 rc, stdout, _stderr = _capture_pilot_main(
                     ["screenshot", str(png_path), "--annotate", "--max-width", "100", "--json", "--compact-json"]
                 )
@@ -1330,6 +1332,9 @@ class OptimizationAndLocalFilterTests(unittest.TestCase):
             self.assertEqual((payload["native_width"], payload["native_height"]), (200, 100))
             self.assertEqual((payload["width"], payload["height"]), (100, 50))
             self.assertEqual(png_overlay.read_png_dimensions(png_path), (100, 50))
+            self.assertEqual(payload["elements_count"], 1)
+            self.assertEqual(payload["rendered_elements"], 1)
+            self.assertEqual(payload["elements"][0]["ref_id"], "@s1:e1")
 
     def test_prefilter_ui_text_and_local_filter(self) -> None:
         noisy = "\n".join(
@@ -1363,13 +1368,19 @@ class OptimizationAndLocalFilterTests(unittest.TestCase):
                             "name": "Address bar",
                             "value": "http://127.0.0.1:4318",
                             "available_actions": ["Click", "SetFocus"],
-                        }
+                        },
+                        {
+                            "ref": "@s9:e2",
+                            "role": "button",
+                            "name": "Save",
+                        },
                     ],
                 },
             }
         )
         flat = pilot_ctl.prefilter_ui_text(ad_json, max_chars=4000)
         self.assertIn("@s9:e1 textfield", flat)
+        self.assertIn('@s9:e2 button "Save"', flat)
         self.assertNotIn("available_actions", flat)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1435,6 +1446,47 @@ class OptimizationAndLocalFilterTests(unittest.TestCase):
 
         res_tagless = _probe_with_models(["aphygo-svea-8b:latest"], "aphygo-svea-8b")
         self.assertTrue(res_tagless["default_model_available"])
+
+    def test_local_llm_url_scheme_validation(self) -> None:
+        bad_urls = [
+            "file:///etc/passwd",
+            "file://localhost/etc/passwd",
+            "ftp://127.0.0.1:11434/v1/chat/completions",
+            "http://",
+        ]
+        with mock.patch.object(
+            pilot_ctl.urllib.request,
+            "urlopen",
+            side_effect=AssertionError("urlopen must not be called"),
+        ):
+            for bad in bad_urls:
+                with self.subTest(bad_url=bad):
+                    res = pilot_ctl.probe_local_llm(llm_url=bad)
+                    self.assertFalse(res["reachable"])
+                    self.assertIn("error", res)
+                    with self.assertRaises(ValueError):
+                        pilot_ctl.query_local_llm("p", "s", llm_url=bad, model="qwen3:4b-instruct")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tree_file = Path(tmp) / "tree.txt"
+                tree_file.write_text('uid=1_1 button "Save"\n', encoding="utf-8")
+                rc, stdout, _stderr = _capture_pilot_main(
+                    [
+                        "local-filter",
+                        "--input",
+                        str(tree_file),
+                        "--goal",
+                        "Save",
+                        "--llm-url",
+                        "file:///etc/passwd",
+                        "--json",
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "LOCAL_LLM_UNAVAILABLE")
+            self.assertIn("http/https", payload["message"])
 
 
 if __name__ == "__main__":

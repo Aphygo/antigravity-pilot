@@ -349,7 +349,6 @@ def probe_local_llm(
     endpoint = (llm_url or os.environ.get("PILOT_LOCAL_LLM_URL") or DEFAULT_LOCAL_LLM_URL).strip()
     target_model = (default_model or os.environ.get("PILOT_LOCAL_LLM_MODEL") or DEFAULT_LOCAL_LLM_MODEL).strip()
     parsed = urllib.parse.urlsplit(endpoint)
-    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "http://127.0.0.1:11434"
     info: Dict[str, Any] = {
         "reachable": False,
         "endpoint": endpoint,
@@ -357,6 +356,10 @@ def probe_local_llm(
         "default_model_available": False,
         "models": [],
     }
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        info["error"] = f"Unsupported LLM URL (expected http/https with host): {endpoint!r}"
+        return info
+    base = f"{parsed.scheme}://{parsed.netloc}"
     for path, key in (("/api/tags", "models"), ("/v1/models", "data")):
         try:
             req = urllib.request.Request(base + path, method="GET")
@@ -602,7 +605,7 @@ def extract_snapshot_elements(
     def walk(node: Any) -> None:
         if len(elements) >= limit or not isinstance(node, dict):
             return
-        ref_id = node.get("ref_id")
+        ref_id = node.get("ref_id") or node.get("ref")
         bounds = node.get("bounds")
         states = node.get("states") or []
         is_hidden = isinstance(states, list) and "hidden" in states
@@ -1149,7 +1152,7 @@ def _flatten_agent_desktop_json(raw_text: str) -> Optional[str]:
     def walk(node: Any, depth: int = 0) -> None:
         if not isinstance(node, dict):
             return
-        ref_id = str(node.get("ref_id") or "").strip()
+        ref_id = str(node.get("ref_id") or node.get("ref") or "").strip()
         role = str(node.get("role") or "").strip()
         name = str(node.get("name") or node.get("description") or "").replace("\n", " ").strip()
         val = str(node.get("value") or "").replace("\n", " ").strip()
@@ -1270,6 +1273,10 @@ def query_local_llm(
     max_tokens: int = 512,
 ) -> Dict[str, Any]:
     """Call an OpenAI-compatible local endpoint (Ollama / llama-server / mlx_lm.server)."""
+    llm_url = llm_url.strip()
+    parsed = urllib.parse.urlsplit(llm_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported LLM URL (expected http/https with host): {llm_url!r}")
     body = json.dumps(
         {
             "model": model,
